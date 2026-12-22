@@ -1,9 +1,10 @@
-"""Conservative project inspection and isolated Docker execution."""
-from dataclasses import dataclass
+"""Static project detection and constrained Docker execution."""
+from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -11,6 +12,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 import zipfile
+
+
+MAX_FILE = 1_000_000
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclass
@@ -21,104 +26,172 @@ class Plan:
     package_manager: str
     install: str
     start: str
-    env: list[str]
-    port: int | None
-    warnings: list[str]
+    env: dict[str, str] = field(default_factory=dict)
+    port: int | None = None
+    warnings: list[str] = field(default_factory=list)
     build: str | None = None
+
+    @property
+    def image(self) -> str:
+        return f"python:{self.runtime}-slim" if self.language == "Python" else f"node:{self.runtime}-slim"
 
 
 class DetectionError(ValueError):
     """Raised when project metadata is insufficient or invalid."""
 
 
-def _read(path: Path, name: str) -> str:
+def read(path: Path, name: str) -> str:
+    file = path / name
     try:
-        return (path / name).read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        if file.is_symlink() or not file.is_file() or file.stat().st_size > MAX_FILE:
+            return ""
+        return file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return ""
 
 
-def _port_hint(text: str) -> int | None:
+def env_examples(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for name in (".env.example", ".env.sample", ".env.template"):
+        for line in read(path, name).splitlines():
+            key, sep, value = line.strip().removeprefix("export ").partition("=")
+            key = key.strip()
+            if sep and ENV_NAME.fullmatch(key):
+                values.setdefault(key, value.strip().strip("\"'"))
+    return values
+
+
+def _port(text: str) -> int | None:
     match = re.search(r"(?:PORT\s*[=:]\s*|localhost:|127\.0\.0\.1:|0\.0\.0\.0:)(\d{2,5})", text, re.I)
     if match and 1 <= int(match.group(1)) <= 65535:
         return int(match.group(1))
     return None
 
 
-def inspect(path: Path, source: str | None = None) -> Plan:
-    files = {p.name for p in path.iterdir() if p.is_file()}
-    warnings: list[str] = []
-    if "package.json" in files:
-        language = "Node.js"
-        try:
-            package = json.loads(_read(path, "package.json"))
-        except json.JSONDecodeError as exc:
-            raise DetectionError(f"package.json is invalid: {exc}") from exc
-        if not isinstance(package, dict):
-            raise DetectionError("package.json must contain a JSON object")
-        scripts = package.get("scripts", {})
-        start = scripts.get("start") if isinstance(scripts, dict) else None
-        if not isinstance(start, str) or not start.strip():
-            raise DetectionError("Node project has no scripts.start; refusing to guess a start command.")
-        engines = package.get("engines", {})
-        node_requirement = engines.get("node", "20") if isinstance(engines, dict) else "20"
-        versions = re.findall(r"\d+(?:\.\d+)?", str(node_requirement))
-        runtime = versions[0] if versions else "20"
-        manager = "pnpm" if "pnpm-lock.yaml" in files else "yarn" if "yarn.lock" in files else "npm"
-        if manager == "npm" and "package-lock.json" not in files:
-            warnings.append("No package-lock.json found; npm install will resolve dependencies without a frozen lockfile")
-        install = {"npm": "npm install", "pnpm": "corepack pnpm install --frozen-lockfile", "yarn": "corepack yarn install --immutable"}[manager]
-        command = "npm run start" if manager == "npm" else f"{manager} start"
-        build = f"{manager} run build" if isinstance(scripts, dict) and scripts.get("build") else None
-        metadata = json.dumps(package)
-    elif "pyproject.toml" in files or "requirements.txt" in files or "Pipfile" in files:
-        language = "Python"
-        requirements = _read(path, "requirements.txt")
-        pyproject = _read(path, "pyproject.toml")
-        runtime = "3.12"
-        for version_file in (".python-version", "runtime.txt"):
-            version_value = _read(path, version_file).strip()
-            version_match = re.search(r"(?:python[- ]?)?(\d+\.\d+)", version_value, re.I)
-            if version_match:
-                runtime = version_match.group(1)
-                break
-        match = re.search(r"requires-python\s*=\s*[\"']([^\"']+)", pyproject)
-        if match:
-            nums = re.findall(r"\d+(?:\.\d+)?", match.group(1))
-            if nums:
-                runtime = nums[0]
-        manager = "pipenv" if "Pipfile" in files else "pip"
-        if "app.py" in files:
-            command = "python app.py"
-        elif "main.py" in files:
-            command = "python main.py"
-        elif "pyproject.toml" in files:
-            # Package entry points cannot be safely inferred from arbitrary TOML.
-            raise DetectionError("Python package found but no app.py/main.py entry point. Add an explicit runit.json configuration.")
-        else:
-            raise DetectionError("Python project found but no app.py/main.py entry point. Add an explicit runit.json configuration.")
-        if manager == "pipenv":
-            install = "pip install pipenv && pipenv install --deploy --system"
-        elif "requirements.txt" in files:
-            install = "pip install -r requirements.txt"
-            if not requirements.strip():
-                warnings.append("requirements.txt is empty")
-        else:
-            install = "pip install ."
-        metadata = pyproject + "\n" + requirements
-        build = None
+def _node(path: Path, files: set[str], source: str, notes: list[str]) -> Plan:
+    try:
+        package = json.loads(read(path, "package.json"))
+    except json.JSONDecodeError as exc:
+        raise DetectionError(f"package.json is invalid: {exc}") from exc
+    if not isinstance(package, dict):
+        raise DetectionError("package.json must contain a JSON object")
+    scripts = package.get("scripts") or {}
+    deps = {**(package.get("dependencies") or {}), **(package.get("devDependencies") or {})}
+    if not isinstance(scripts, dict) or not isinstance(deps, dict):
+        raise DetectionError("package.json scripts and dependencies must be objects")
+    manager = "pnpm" if "pnpm-lock.yaml" in files else "yarn" if "yarn.lock" in files else "npm"
+    if manager == "npm":
+        install = "npm ci" if "package-lock.json" in files else "npm install"
+        if install == "npm install":
+            notes.append("No npm lockfile found; dependency versions may change between runs")
+    elif manager == "pnpm":
+        install = "corepack pnpm install --frozen-lockfile"
     else:
-        raise DetectionError("Could not identify a supported Python or Node.js project.")
-    env_text = _read(path, ".env.example") or _read(path, ".env.sample") or _read(path, ".env.template")
-    env = [line.split("=", 1)[0].strip() for line in env_text.splitlines() if line.strip() and not line.lstrip().startswith("#") and "=" in line]
-    if (path / ".env").exists():
-        warnings.append(".env exists; host values are intentionally not copied into the container")
-    if not env:
-        warnings.append("No environment names found in .env.example, .env.sample, or .env.template")
-    port = _port_hint(_read(path, "README.md") + "\n" + metadata)
+        install = "corepack yarn install --immutable" if "yarn.lock" in files else "corepack yarn install"
+    pinned = read(path, ".nvmrc") or read(path, ".node-version")
+    engine = str((package.get("engines") or {}).get("node", ""))
+    version = next(iter(re.findall(r"\d+", pinned or engine)), "22")
+    if int(version) < 18:
+        notes.append(f"Requested Node.js {version} is old; using Node.js 22 may be safer")
+    run = {"npm": "npm run", "pnpm": "corepack pnpm run", "yarn": "corepack yarn run"}[manager]
+    script = next((candidate for candidate in ("dev", "start", "serve") if candidate in scripts), None)
+    start = f"{run} {script}" if script else ""
+    if not start:
+        for entry in ("server.js", "index.js", "app.js"):
+            if entry in files:
+                start = f"node {entry}"
+                break
+    if not start:
+        raise DetectionError("No start command detected. Add scripts.start or choose --start explicitly.")
+    build = f"{run} build" if "build" in scripts and script != "dev" else None
+    if "vite" in deps:
+        port = 5173
+        if script == "dev":
+            start += " -- --host 0.0.0.0"
+    elif deps.keys() & {"next", "express", "react-scripts", "fastify", "koa", "nuxt"}:
+        port = 3000
+    else:
+        port = _port(read(path, "README.md") + json.dumps(package))
     if port is None:
-        warnings.append("No port detected; the app will run without a published host port")
-    return Plan(source or str(path), language, runtime, manager, install, command, env, port, warnings, build)
+        notes.append("No port detected; no host port will be published")
+    return Plan(source, "Node.js", version, manager, install, start, port=port, warnings=notes, build=build)
+
+
+def _python(path: Path, files: set[str], source: str, notes: list[str]) -> Plan:
+    version = "3.12"
+    for version_file in (".python-version", "runtime.txt"):
+        match = re.search(r"\d+\.\d+", read(path, version_file))
+        if match:
+            version = match.group()
+            break
+    pyproject = read(path, "pyproject.toml")
+    match = re.search(r"requires-python\s*=\s*[\"']([^\"']+)", pyproject)
+    if match:
+        found = re.search(r"\d+\.\d+", match.group(1))
+        if found:
+            version = found.group()
+    if "Pipfile" in files:
+        manager, install = "pipenv", "pip install pipenv && pipenv install --deploy --system"
+    elif "uv.lock" in files:
+        manager, install = "pip", "pip install -r requirements.txt" if "requirements.txt" in files else "pip install ."
+        notes.append("uv.lock found; v0.1 currently installs with pip, so lock resolution may differ")
+    elif "poetry.lock" in files:
+        manager, install = "pip", "pip install -r requirements.txt" if "requirements.txt" in files else "pip install ."
+        notes.append("poetry.lock found; v0.1 currently installs with pip, so lock resolution may differ")
+    else:
+        manager = "pip"
+        install = "pip install -r requirements.txt" if "requirements.txt" in files else "pip install ."
+    entry = next((name for name in ("app.py", "main.py", "server.py", "run.py") if name in files and not (path / name).is_symlink()), None)
+    deps = (read(path, "requirements.txt") + pyproject).lower()
+    start = ""
+    port = None
+    if "manage.py" in files:
+        start, port = "python manage.py runserver 0.0.0.0:8000", 8000
+        notes.append("Database migrations are not run automatically")
+    elif entry:
+        source_code = read(path, entry)
+        if "streamlit" in source_code:
+            start, port = f"streamlit run {entry} --server.address=0.0.0.0", 8501
+        elif "FastAPI(" in source_code and "uvicorn" in deps:
+            obj = re.search(r"^(\w+)\s*=\s*FastAPI\(", source_code, re.M)
+            if obj:
+                start, port = f"uvicorn {entry[:-3]}:{obj.group(1)} --host 0.0.0.0 --port 8000", 8000
+        elif "Flask(" in source_code:
+            start, port = f"flask --app {entry[:-3]} run --host 0.0.0.0 --port 5000", 5000
+        if not start:
+            start = f"python {entry}"
+    if not start:
+        raise DetectionError("No Python entry point detected. Add app.py/main.py or set --start explicitly.")
+    if port is None:
+        port = _port(read(path, "README.md") + pyproject)
+    if port is None:
+        notes.append("No port detected; no host port will be published")
+    if "requirements.txt" in files and not read(path, "requirements.txt").strip():
+        notes.append("requirements.txt is empty")
+    return Plan(source, "Python", version, manager, install, start, port=port, warnings=notes)
+
+
+def inspect(path: Path, source: str | None = None) -> Plan:
+    if not path.is_dir():
+        raise DetectionError(f"Project folder does not exist: {path}")
+    files = {p.name for p in path.iterdir() if p.is_file() and not p.is_symlink()}
+    notes: list[str] = []
+    has_node = "package.json" in files
+    has_python = bool(files & {"requirements.txt", "pyproject.toml", "Pipfile", "manage.py", "setup.py"})
+    if not has_node and not has_python:
+        if (path / "package.json").is_symlink() or any((path / name).is_symlink() for name in ("requirements.txt", "pyproject.toml", "Pipfile", "manage.py", "setup.py")):
+            raise DetectionError("Project manifest is a symlink; symlinked manifests are not followed")
+    if not has_node and not has_python:
+        raise DetectionError("Could not identify a supported Python or Node.js project.")
+    if has_node and has_python:
+        notes.append("Both Python and Node.js project files found; Node.js was selected")
+    plan = _node(path, files, source or str(path), notes) if has_node else _python(path, files, source or str(path), notes)
+    plan.env = env_examples(path)
+    if not plan.env:
+        plan.warnings.append("No environment names found in .env.example, .env.sample, or .env.template")
+    if (path / ".env").exists():
+        plan.warnings.append("A host .env file exists; it will not be copied or passed to the container")
+    return plan
 
 
 def _github_parts(source: str) -> tuple[str, str, str | None]:
@@ -128,11 +201,8 @@ def _github_parts(source: str) -> tuple[str, str, str | None]:
     parts = parsed.path.strip("/").split("/")
     if len(parts) < 2:
         raise DetectionError("Use https://github.com/owner/repository")
-    owner, repo = parts[0], parts[1].removesuffix(".git")
-    branch = None
-    if len(parts) >= 4 and parts[2] == "tree":
-        branch = "/".join(parts[3:])
-    return owner, repo, branch
+    branch = "/".join(parts[3:]) if len(parts) >= 4 and parts[2] == "tree" else None
+    return parts[0], parts[1].removesuffix(".git"), branch
 
 
 def resolve_source(source: str) -> tuple[Path, tempfile.TemporaryDirectory | None]:
@@ -143,8 +213,7 @@ def resolve_source(source: str) -> tuple[Path, tempfile.TemporaryDirectory | Non
             if branch:
                 branches = [branch]
             else:
-                api = f"https://api.github.com/repos/{owner}/{repo}"
-                request = Request(api, headers={"Accept": "application/vnd.github+json", "User-Agent": "runit-cli"})
+                request = Request(f"https://api.github.com/repos/{owner}/{repo}", headers={"Accept": "application/vnd.github+json", "User-Agent": "runit-cli"})
                 try:
                     with urlopen(request, timeout=15) as response:
                         branches = [json.load(response).get("default_branch", "main")]
@@ -154,12 +223,11 @@ def resolve_source(source: str) -> tuple[Path, tempfile.TemporaryDirectory | Non
                     if not match:
                         raise DetectionError("Could not determine the repository default branch from GitHub")
                     branches = [match.group(1)]
-            error = None
+            error: Exception | None = None
             for candidate in branches:
-                archive_url = f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{candidate}"
+                url = f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{candidate}"
                 try:
-                    request = Request(archive_url, headers={"User-Agent": "runit-cli"})
-                    with urlopen(request, timeout=30) as response:
+                    with urlopen(Request(url, headers={"User-Agent": "runit-cli"}), timeout=30) as response:
                         data = response.read(100 * 1024 * 1024 + 1)
                     if len(data) > 100 * 1024 * 1024:
                         raise DetectionError("Repository archive exceeds the 100 MiB download limit")
@@ -191,80 +259,88 @@ def resolve_source(source: str) -> tuple[Path, tempfile.TemporaryDirectory | Non
     return path, None
 
 
-def choose_host_port(port: int) -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", port))
-        return port
-
-
-def run_container(plan: Plan, path: Path, yes: bool = False) -> int:
-    image = f"python:{plan.runtime}-slim" if plan.language == "Python" else f"node:{plan.runtime}-slim"
-    args = ["docker", "run", "--rm", "--network", "bridge", "--memory", "1g", "--cpus", "1", "--pids-limit", "256", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,size=128m", "--tmpfs", "/home/runit:rw,nosuid,size=128m", "--env", "HOME=/home/runit", "-v", f"{path}:/workspace:ro", "-w", "/workspace"]
-    if plan.port:
-        try:
-            host_port = choose_host_port(plan.port)
-        except OSError:
-            host_port = 0
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", 0))
-                host_port = sock.getsockname()[1]
-            print(f"Port {plan.port} is busy; using host port {host_port} mapped to container port {plan.port}.")
-        args += ["-p", f"127.0.0.1:{host_port}:{plan.port}"]
-    if not yes:
-        print("Security note: Docker reduces access to your host, but kernel/runtime bugs and network access remain possible.")
-        if input("Run this untrusted project? [y/N] ").strip().lower() not in {"y", "yes"}:
-            print("Cancelled.")
-            return 1
-    volume = "runit-deps-" + secrets.token_hex(8)
+def choose_host_port(port: int) -> tuple[int, str | None]:
     try:
-        init = subprocess.run(["docker", "volume", "create", volume], capture_output=True, text=True)
-        if init.returncode:
-            print("Could not create a temporary Docker volume. Check Docker permissions and available disk space.")
-            return init.returncode
-        owner_setup = subprocess.run(["docker", "run", "--rm", "--user", "0:0", "-v", f"{volume}:/deps", image, "sh", "-lc", "mkdir -p /deps && chown -R 1000:1000 /deps"], check=False)
-        if owner_setup.returncode:
-            print("Could not prepare the temporary dependency volume for the unprivileged user.")
-            return owner_setup.returncode
-        dependency_path = "/deps"
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", port))
+        return port, None
+    except OSError:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1], f"Port {port} is occupied; publishing the app on host port {sock.getsockname()[1]}."
+
+
+def docker_available() -> str | None:
+    if not shutil.which("docker"):
+        return "Docker CLI was not found. Install Docker and start Docker Desktop."
+    result = subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    return None if result.returncode == 0 else "Docker is installed but its daemon is unavailable. Start Docker Desktop and retry."
+
+
+def _container_base(image: str) -> list[str]:
+    return ["docker", "run", "--rm", "--init", "--network", "bridge", "--memory", "1g", "--cpus", "1", "--pids-limit", "256", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,size=256m", "--tmpfs", "/home/runit:rw,nosuid,size=128m", "-e", "HOME=/home/runit", image]
+
+
+def run_container(plan: Plan, path: Path, yes: bool = False, start_override: str | None = None, port_override: int | None = None, env_values: dict[str, str] | None = None) -> int:
+    port = port_override if port_override is not None else plan.port
+    host_port = None
+    if port:
+        host_port, note = choose_host_port(port)
+        if note:
+            print(note)
+    start = start_override or plan.start
+    print("\nIsolation note: code runs as a non-root user with resource limits, no host home, no Docker socket, and no host env file. Docker/kernel escapes, network access, and malicious code inside the project remain possible.")
+    if not yes and input("Run this untrusted project? [y/N] ").strip().lower() not in {"y", "yes"}:
+        print("Cancelled.")
+        return 1
+    volume = "runit-work-" + secrets.token_hex(8)
+    try:
+        created = subprocess.run(["docker", "volume", "create", volume], stdout=subprocess.DEVNULL, check=False)
+        if created.returncode:
+            print("Could not create the temporary Docker workspace volume.")
+            return created.returncode
+        setup = subprocess.run(["docker", "run", "--rm", "--user", "0:0", "-v", f"{volume}:/workspace", plan.image, "sh", "-lc", "chown -R 1000:1000 /workspace"], check=False)
+        if setup.returncode:
+            print("Could not prepare the temporary workspace volume.")
+            return setup.returncode
+        install_command = plan.install
         if plan.language == "Python":
-            install_cmd = f"PYTHONUSERBASE=/deps pip install --user -r requirements.txt" if "requirements.txt" in {p.name for p in path.iterdir()} else "PYTHONUSERBASE=/deps pip install --user ."
-            dependency_path = "/deps"
+            install_command = "python -m venv /workspace/.runit-venv && . /workspace/.runit-venv/bin/activate && " + plan.install
         elif plan.package_manager == "npm":
-            install_cmd = "mkdir -p /deps/node_modules && cp package.json /deps/package.json && if [ -f package-lock.json ]; then cp package-lock.json /deps/package-lock.json; fi && cd /deps && npm install"
-            dependency_path = "/deps"
+            install_command = "npm ci" if "package-lock.json" in {p.name for p in path.iterdir()} else "npm install"
         elif plan.package_manager == "pnpm":
-            install_cmd = "corepack pnpm install --dir /workspace --store-dir /deps/store --frozen-lockfile"
-            dependency_path = "/workspace/node_modules"
+            install_command = "cp -a /source/. /workspace/ && cd /workspace && corepack pnpm install --frozen-lockfile"
         elif plan.package_manager == "yarn":
-            install_cmd = "corepack yarn install --immutable --modules-folder /deps/node_modules"
-        build = subprocess.run(["docker", "run", "--rm", "--network", "bridge", "--memory", "1g", "--cpus", "1", "--pids-limit", "256", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,size=256m", "--tmpfs", "/home/runit:rw,nosuid,size=256m", "-e", "HOME=/home/runit", "-e", "PYTHONUSERBASE=/deps", "-v", f"{path}:/workspace:ro", "-v", f"{volume}:/deps", "-w", "/workspace", image, "sh", "-lc", install_cmd], check=False)
-        if build.returncode:
-            print("Dependency installation failed. Check the package manifest, lockfile, runtime version, and network access.")
-            return build.returncode
-        if plan.build:
-            build_args = ["docker", "run", "--rm", "--network", "bridge", "--memory", "1g", "--cpus", "1", "--pids-limit", "256", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,size=256m", "--tmpfs", "/home/runit:rw,nosuid,size=256m", "-e", "HOME=/home/runit", "-v", f"{path}:/source:ro", "-v", f"{volume}:/workspace", "-w", "/workspace"]
-            copy_and_build = "cp -a /source/. /workspace/ && " + plan.build
-            if plan.language == "Node.js":
-                build_args += ["-e", "NODE_PATH=/deps/node_modules"]
-            build_result = subprocess.run([*build_args, image, "sh", "-lc", copy_and_build], check=False)
-            if build_result.returncode:
-                print("The project build step failed. Check compiler output and project build instructions.")
-                return build_result.returncode
-        run_args = ["docker", "run", "--rm", "--network", "bridge", "--memory", "1g", "--cpus", "1", "--pids-limit", "256", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--user", "1000:1000", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--tmpfs", "/home/runit:rw,nosuid,size=64m", "-e", "HOME=/home/runit", "-v", f"{path}:/source:ro", "-w", "/workspace"]
-        if plan.build:
-            run_args += ["-v", f"{volume}:/workspace:ro"]
-        else:
-            run_args += ["--tmpfs", "/workspace:rw,nosuid,size=64m", "-v", f"{volume}:{dependency_path}:ro"]
+            install_command = "cp -a /source/. /workspace/ && cd /workspace && corepack yarn install --immutable"
+        # Copy project files as root before any repository command is executed,
+        # then return ownership to the unprivileged install/build user.
+        copy = subprocess.run(["docker", "run", "--rm", "--user", "0:0", "-v", f"{path}:/source:ro", "-v", f"{volume}:/workspace", plan.image, "sh", "-lc", "cp -R /source/. /workspace/ && chown -R 1000:1000 /workspace"], check=False)
+        if copy.returncode:
+            print("Could not copy the project into the temporary workspace.")
+            return copy.returncode
+        install_command = "cd /workspace && " + install_command
+        install_args = _container_base(plan.image)[:-1] + ["-v", f"{path}:/source:ro", "-v", f"{volume}:/workspace", "-w", "/workspace", plan.image, "sh", "-lc", install_command]
+        installed = subprocess.run(install_args, check=False)
+        if installed.returncode:
+            print("Dependency installation failed. Check dependency versions, lockfiles, runtime requirements, and network access.")
+            return installed.returncode
+        if plan.build and plan.package_manager in {"npm", "pnpm", "yarn"}:
+            build_cmd = "cd /workspace && " + plan.build
+            built = subprocess.run(_container_base(plan.image)[:-1] + ["-v", f"{volume}:/workspace", "-w", "/workspace", plan.image, "sh", "-lc", build_cmd], check=False)
+            if built.returncode:
+                print("Project build failed. Review compiler output and the repository build instructions.")
+                return built.returncode
+        args = _container_base(plan.image)[:-1] + ["--read-only", "-v", f"{volume}:/workspace", "-w", "/workspace"]
+        for key, value in (env_values or {}).items():
+            args += ["-e", f"{key}={value}"]
         if plan.language == "Python":
-            run_args += ["-e", "PYTHONUSERBASE=/deps"]
-        if plan.language == "Node.js":
-            run_args += ["-e", "NODE_PATH=/deps/node_modules"]
-        if plan.port:
-            run_args += ["-p", f"127.0.0.1:{host_port}:{plan.port}"]
-        start_command = "cp -a /source/. /workspace/ && " + plan.start if plan.build else f"mkdir -p /workspace && cp -a /source/. /workspace/ && cd /workspace && {plan.start}"
-        result = subprocess.run([*run_args, image, "sh", "-lc", start_command], check=False)
+            args += ["-e", "PATH=/workspace/.runit-venv/bin:/usr/local/bin:/usr/bin:/bin"]
+        if host_port and port:
+            args += ["-p", f"127.0.0.1:{host_port}:{port}", "-e", f"PORT={port}", "-e", "HOST=0.0.0.0"]
+            print(f"App URL: http://localhost:{host_port}")
+        result = subprocess.run([*args, plan.image, "sh", "-lc", start], check=False)
         if result.returncode:
-            print("The application failed after dependencies installed. Likely causes include incompatible or unpinned dependencies, a missing environment value, or an invalid start command. Review the first traceback above and the project's setup documentation.")
+            print("Application failed after dependency installation. Check the first error above for a missing module, incompatible dependency, missing environment value, or start command issue.")
         return result.returncode
     except FileNotFoundError:
         print("Docker CLI was not found. Install Docker and start its daemon.")
