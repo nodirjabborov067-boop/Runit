@@ -157,7 +157,7 @@ def _python(path: Path, files: set[str], source: str, notes: list[str]) -> Plan:
             if obj:
                 start, port = f"uvicorn {entry[:-3]}:{obj.group(1)} --host 0.0.0.0 --port 8000", 8000
         elif "Flask(" in source_code:
-            start, port = f"flask --app {entry[:-3]} run --host 0.0.0.0 --port 5000", 5000
+            start, port = f"flask --app {entry[:-3]} run --no-debugger --host 0.0.0.0 --port 5000", 5000
         if not start:
             start = f"python {entry}"
     if not start:
